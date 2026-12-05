@@ -61,6 +61,12 @@ from .const import (
     CONF_GET_HOURLY,
     CONF_GET_HOURLY_DAYS,
     CONF_RES_ENABLE,
+    CONF_RES_GET_BILL,
+    CONF_RES_GET_DAILY,
+    CONF_RES_GET_HOURLY,
+    CONF_RES_GET_HOURLY_DAYS,
+    CONF_RES_NAME,
+    CONF_RES_TYPE,
     CONF_CUSTOM_FUEL_CENTS,
     CONF_CUSTOM_FIXED_RATE,
     CONF_CUSTOM_SUBSIDY,
@@ -112,10 +118,14 @@ async def async_setup_platform(
     if "token_lock" not in token_bucket:
         token_bucket["token_lock"] = asyncio.Lock()
 
+    main_name = (discovery_info.get(CONF_NAME) or "").strip() or DEFAULT_NAME
+    unique_id_name = (discovery_info.get("unique_id_name") or "").strip() or None
+
     main_sensor = CLPSensor(
         hass=hass,
         sensor_type="main",
-        name=discovery_info.get(CONF_NAME, DEFAULT_NAME),
+        name=main_name,
+        unique_id_name=unique_id_name,
         timeout=int(float(discovery_info.get(CONF_TIMEOUT, 30) or 30)),
         type=discovery_info.get(CONF_TYPE, ""),
         get_acct=discovery_info.get(CONF_GET_ACCT, False),
@@ -167,20 +177,31 @@ async def async_setup_platform(
         )
 
     if discovery_info.get(CONF_RES_ENABLE, False):
-        res_name = f"{main_sensor.name} Renewable Energy"
+        res_name = (discovery_info.get(CONF_RES_NAME) or "").strip() or f"{main_sensor.name} Renewable Energy"
+        res_uid_name = (
+            (discovery_info.get(CONF_RES_NAME) or "").strip()
+            or (f"{unique_id_name} Renewable Energy" if unique_id_name else None)
+        )
         res_sensor = CLPSensor(
             hass=hass,
             sensor_type="renewable_energy",
             name=res_name,
+            unique_id_name=res_uid_name,
             timeout=int(float(discovery_info.get(CONF_TIMEOUT, 30) or 30)),
-            type=discovery_info.get(CONF_TYPE, ""),
+            type=discovery_info.get(CONF_RES_TYPE, discovery_info.get(CONF_TYPE, "")),
             get_acct=False,
-            get_bill=True,
+            get_bill=discovery_info.get(CONF_RES_GET_BILL, True),
             get_estimation=False,
             get_bimonthly=True,
-            get_daily=True,
-            get_hourly=True,
-            get_hourly_days=int(float(discovery_info.get(CONF_GET_HOURLY_DAYS, 2) or 2)),
+            get_daily=discovery_info.get(CONF_RES_GET_DAILY, True),
+            get_hourly=discovery_info.get(CONF_RES_GET_HOURLY, True),
+            get_hourly_days=int(
+                float(
+                    discovery_info.get(CONF_RES_GET_HOURLY_DAYS)
+                    or discovery_info.get(CONF_GET_HOURLY_DAYS, 2)
+                    or 2
+                )
+            ),
             entry_id=entry_id,
         )
         if entry_id and entry_id in domain_data and isinstance(domain_data[entry_id], dict):
@@ -189,7 +210,7 @@ async def async_setup_platform(
             domain_data.setdefault("sensors", []).append(res_sensor)
         entities.append(res_sensor)
 
-    async_add_entities(entities, update_before_add=True)
+    async_add_entities(entities, update_before_add=False)
 
 
 async def async_setup_entry(
@@ -198,7 +219,12 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the sensor platform from a config entry."""
-    merged = {**config_entry.data, **config_entry.options, "entry_id": config_entry.entry_id}
+    merged = {
+        **config_entry.data,
+        **config_entry.options,
+        "entry_id": config_entry.entry_id,
+        "unique_id_name": config_entry.data.get(CONF_NAME),
+    }
     await async_setup_platform(
         hass,
         {},
@@ -252,6 +278,7 @@ class CLPSensor(SensorEntity):
         custom_tier_rates: str | list[float] | None = None,
         custom_tier_limits: str | list[float] | None = None,
         entry_id: str | None = None,
+        unique_id_name: str | None = None,
     ) -> None:
         _LOGGER.debug("[SENSOR INIT] type=%s, name=%s, entry_id=%s", sensor_type, name, entry_id)
         self.hass = hass
@@ -293,7 +320,8 @@ class CLPSensor(SensorEntity):
             self._attr_suggested_object_id = "clp_renewable_energy"
         else:
             self._attr_suggested_object_id = f"clp_{sensor_type}"
-        self._attr_unique_id = f"clphk_{sensor_type}_{name.replace(' ', '_').lower()}"
+        uid_base = (unique_id_name or name).replace(' ', '_').lower()
+        self._attr_unique_id = f"clphk_{sensor_type}_{uid_base}"
 
         self._account = None
         self._bills = None
@@ -315,6 +343,52 @@ class CLPSensor(SensorEntity):
         self._no_account_warned = False
         self._multi_account_warned = False
         self._sub_sensors: list[CLPSubSensor] = []
+        self._initial_refresh_task: asyncio.Task | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Schedule an immediate non-blocking background update after entity registration."""
+        await super().async_added_to_hass()
+        if not self._access_token or self._fatal_error:
+            return
+        entry = (
+            self.hass.config_entries.async_get_entry(self._entry_id)
+            if self._entry_id and getattr(self.hass, "config_entries", None)
+            else None
+        )
+        coro = self._async_initial_update()
+        if entry is not None and hasattr(entry, "async_create_background_task"):
+            self._initial_refresh_task = entry.async_create_background_task(
+                self.hass,
+                coro,
+                f"clphk_initial_update_{self._sensor_type}",
+            )
+        else:
+            self._initial_refresh_task = self.hass.async_create_background_task(
+                coro,
+                f"clphk_initial_update_{self._sensor_type}",
+            )
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel any pending initial background update when removed."""
+        if self._initial_refresh_task is not None and not self._initial_refresh_task.done():
+            self._initial_refresh_task.cancel()
+        self._initial_refresh_task = None
+        await super().async_will_remove_from_hass()
+
+    async def _async_initial_update(self) -> None:
+        """Fetch initial data in the background without blocking HA startup."""
+        try:
+            # Yield once so EntityPlatform finishes adding this entity and sub-sensors first.
+            await asyncio.sleep(0)
+            if self.hass is None or not self.entity_id:
+                return
+            await self.async_update_ha_state(force_refresh=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as ex:
+            _LOGGER.debug("%s: initial background update failed: %s", self._name, ex)
+        finally:
+            self._initial_refresh_task = None
 
     @property
     def available(self) -> bool:
@@ -393,7 +467,10 @@ class CLPSensor(SensorEntity):
         now = datetime.datetime.now(self._timezone)
         current_ym = (now.year, now.month)
         if not force and self._latest_tariff and self._latest_tariff.get("year_month") == current_ym:
-            return self._latest_tariff
+            if self._latest_tariff.get("last_synced") or (
+                self._tariff_last_fetch_time and now <= self._tariff_last_fetch_time + HOURLY_TASK_INTERVAL
+            ):
+                return self._latest_tariff
 
         start_date = f"{now.year}{now.month:02d}01000000"
         try:
@@ -418,48 +495,54 @@ class CLPSensor(SensorEntity):
                 )
                 if resp.status_code == 200:
                     data = resp.json()
-                    fuel_rate = 39.4
-                    special_rebate = 0.0
-                    energy_charge = 0.945
-                    rebate = 0.172
-                    tier_rates = []
-                    tier_limits = []
-                    energy_items = [x for x in data.get("results", []) if x.get("ChargeType") == "Energy charge"]
-                    for idx, item in enumerate(energy_items):
-                        r = float(item.get("Rate", 0))
-                        tier_rates.append(round(r, 4))
-                        if idx < len(energy_items) - 1:
-                            c = float(item.get("Consumption", 0))
-                            tier_limits.append(c)
+                    results = data.get("results") if isinstance(data, dict) else None
+                    if isinstance(results, list) and results:
+                        fuel_rate = 39.4
+                        special_rebate = 0.0
+                        energy_charge = 0.945
+                        rebate = 0.172
+                        tier_rates = []
+                        tier_limits = []
+                        energy_items = [x for x in results if isinstance(x, dict) and x.get("ChargeType") == "Energy charge"]
+                        for idx, item in enumerate(energy_items):
+                            r = safe_float(item.get("Rate"))
+                            if r is not None and r > 0:
+                                tier_rates.append(round(r, 4))
+                                if idx < len(energy_items) - 1:
+                                    c = safe_float(item.get("Consumption"))
+                                    if c is not None and c > 0:
+                                        tier_limits.append(c)
 
-                    for item in data.get("results", []):
-                        ct = item.get("ChargeType")
-                        r = float(item.get("Rate", 0))
-                        if ct == "Fuel cost adjustment":
-                            fuel_rate = round(r * 100, 2)
-                        elif ct == "Special fuel rebate":
-                            special_rebate = round(abs(r) * 100, 2)
-                        elif ct == "Energy charge" and not energy_charge:
-                            energy_charge = r
-                        elif ct == "Energy saving rebate":
-                            rebate = abs(r)
+                        for item in results:
+                            if not isinstance(item, dict):
+                                continue
+                            ct = item.get("ChargeType")
+                            r = safe_float(item.get("Rate"))
+                            if r is None:
+                                continue
+                            if ct == "Fuel cost adjustment":
+                                fuel_rate = round(r * 100, 2)
+                            elif ct == "Special fuel rebate":
+                                special_rebate = round(abs(r) * 100, 2)
+                            elif ct == "Energy saving rebate":
+                                rebate = abs(r)
 
-                    self._latest_tariff = {
-                        "year_month": current_ym,
-                        "fuel_cents": fuel_rate,
-                        "special_fuel_rebate_cents": special_rebate,
-                        "energy_charge": tier_rates[0] if tier_rates else energy_charge,
-                        "tier_rates": tier_rates or list(DEFAULT_TIER_RATES),
-                        "tier_limits": tier_limits if tier_rates else list(DEFAULT_TIER_LIMITS),
-                        "rebate": rebate,
-                        "last_synced": now.isoformat(),
-                    }
-                    self._tariff_last_fetch_time = now
-                    _LOGGER.debug(
-                        "[TARIFF] Successfully fetched CLP tariff for %04d-%02d: fuel=%.2f¢, special_rebate=%.2f¢, tiers=%s",
-                        now.year, now.month, fuel_rate, special_rebate, tier_rates,
-                    )
-                    return self._latest_tariff
+                        self._latest_tariff = {
+                            "year_month": current_ym,
+                            "fuel_cents": fuel_rate,
+                            "special_fuel_rebate_cents": special_rebate,
+                            "energy_charge": tier_rates[0] if tier_rates else energy_charge,
+                            "tier_rates": tier_rates or list(DEFAULT_TIER_RATES),
+                            "tier_limits": tier_limits if tier_rates else list(DEFAULT_TIER_LIMITS),
+                            "rebate": rebate,
+                            "last_synced": now.isoformat(),
+                        }
+                        self._tariff_last_fetch_time = now
+                        _LOGGER.debug(
+                            "[TARIFF] Successfully fetched CLP tariff for %04d-%02d: fuel=%.2f¢, special_rebate=%.2f¢, tiers=%s",
+                            now.year, now.month, fuel_rate, special_rebate, tier_rates,
+                        )
+                        return self._latest_tariff
         except Exception as ex:
             _LOGGER.debug("[TARIFF] Could not fetch latest CLP tariff from official calculator API: %s", ex)
 
@@ -469,12 +552,12 @@ class CLPSensor(SensorEntity):
                 "fuel_cents": 47.4 if (now.year == 2026 and now.month >= 11) else 39.4,
                 "special_fuel_rebate_cents": 0.0,
                 "energy_charge": 0.945,
-                "tier_rates": [0.945, 1.079, 1.237, 1.545, 1.774, 1.878, 1.890],
-                "tier_limits": [400.0, 600.0, 800.0, 800.0, 800.0, 800.0],
+                "tier_rates": list(DEFAULT_TIER_RATES),
+                "tier_limits": list(DEFAULT_TIER_LIMITS),
                 "rebate": 0.172,
                 "last_synced": None,
             }
-            self._tariff_last_fetch_time = now
+        self._tariff_last_fetch_time = now
         return self._latest_tariff
 
     def get_effective_tariff_rate(self) -> float:
@@ -484,7 +567,7 @@ class CLPSensor(SensorEntity):
             return round(self._custom_fixed_rate, 4)
 
         # 2. Custom rate entity
-        if self._custom_rate_entity:
+        if self._custom_rate_entity and self.hass is not None:
             state_obj = self.hass.states.get(self._custom_rate_entity)
             if state_obj and state_obj.state not in (None, "unknown", "unavailable"):
                 try:
@@ -850,6 +933,17 @@ class CLPSensor(SensorEntity):
             except Exception as ex:
                 _LOGGER.debug("Could not start reauth flow: %s", ex)
 
+    def _safe_add_external_statistics(
+        self,
+        metadata: StatisticMetaData,
+        statistics: list[StatisticData],
+    ) -> None:
+        """Write external statistics only when Recorder is initialized."""
+        try:
+            async_add_external_statistics(self.hass, metadata, statistics)
+        except KeyError as ex:
+            _LOGGER.debug("Recorder not available; skipping external statistics import: %s", ex)
+
     async def _import_hourly_statistics(self, hourly_records: list[dict]):
         """Import raw hourly energy data directly into Home Assistant Recorder Statistics."""
         if not hourly_records:
@@ -933,7 +1027,7 @@ class CLPSensor(SensorEntity):
             meta_kwargs["unit_class"] = "energy"
 
         metadata = StatisticMetaData(**meta_kwargs)
-        async_add_external_statistics(self.hass, metadata, statistics)
+        self._safe_add_external_statistics(metadata, statistics)
 
         # Import hourly cost statistics
         effective_rate = self.get_effective_tariff_rate()
@@ -990,7 +1084,7 @@ class CLPSensor(SensorEntity):
             meta_cost_kwargs["unit_class"] = None
 
         metadata_cost = StatisticMetaData(**meta_cost_kwargs)
-        async_add_external_statistics(self.hass, metadata_cost, cost_statistics)
+        self._safe_add_external_statistics(metadata_cost, cost_statistics)
 
     async def _import_daily_statistics(self, daily_records: list[dict]):
         """Import official daily energy data directly into Home Assistant Recorder Statistics."""
@@ -1072,7 +1166,7 @@ class CLPSensor(SensorEntity):
             meta_kwargs["unit_class"] = "energy"
 
         metadata = StatisticMetaData(**meta_kwargs)
-        async_add_external_statistics(self.hass, metadata, statistics)
+        self._safe_add_external_statistics(metadata, statistics)
 
         # Import daily cost statistics
         effective_rate = self.get_effective_tariff_rate()
@@ -1129,7 +1223,7 @@ class CLPSensor(SensorEntity):
             meta_cost_kwargs["unit_class"] = None
 
         metadata_cost = StatisticMetaData(**meta_cost_kwargs)
-        async_add_external_statistics(self.hass, metadata_cost, cost_statistics)
+        self._safe_add_external_statistics(metadata_cost, cost_statistics)
 
     @handle_errors
     async def main_get_account_detail(self):
@@ -1190,7 +1284,8 @@ class CLPSensor(SensorEntity):
             },
         )
 
-        transactions = (response['data'] or {}).get('transactions') or []
+        data = response.get('data')
+        transactions = (data.get('transactions') if isinstance(data, dict) else None) or []
         if transactions:
             bills = {
                 'bill': [],
@@ -1265,8 +1360,9 @@ class CLPSensor(SensorEntity):
             },
         )
 
-        if response['data']:
-            results = response['data'].get('results') or []
+        data = response.get('data')
+        if isinstance(data, dict):
+            results = data.get('results') or []
             if results and self._type.upper() == 'BIMONTHLY':
                 self._state_data_type = 'BIMONTHLY'
                 self._attr_native_value = safe_float(results[0].get('totKwh'))
@@ -1290,10 +1386,10 @@ class CLPSensor(SensorEntity):
         # CLP Daily API allows up to ~31 days per request.
         # Backfill 2 months on initial setup; subsequent 12h updates fetch current month only.
         months_to_fetch = 2 if not getattr(self, "_daily_backfill_done", False) else 1
-        all_results: list[dict] = []
-        for i in range(months_to_fetch - 1, -1, -1):
-            m_start = this_month - relativedelta.relativedelta(months=i)
-            m_end = this_month - relativedelta.relativedelta(months=i - 1)
+
+        async def _fetch_month(month_offset: int) -> list[dict]:
+            m_start = this_month - relativedelta.relativedelta(months=month_offset)
+            m_end = this_month - relativedelta.relativedelta(months=month_offset - 1)
             try:
                 response = await self.api_request(
                     method="POST",
@@ -1310,10 +1406,17 @@ class CLPSensor(SensorEntity):
                     },
                 )
                 if response and response.get('data'):
-                    res = response['data'].get('results') or []
-                    all_results.extend(res)
+                    return response['data'].get('results') or []
+            except FatalAuthError:
+                raise
             except Exception as ex:
                 _LOGGER.debug("Could not fetch daily records for %s: %s", m_start.strftime("%Y-%m"), ex)
+            return []
+
+        month_batches = await asyncio.gather(
+            *(_fetch_month(i) for i in range(months_to_fetch - 1, -1, -1))
+        )
+        all_results: list[dict] = [row for batch in month_batches for row in batch]
 
         if all_results:
             self._daily_backfill_done = True
@@ -1350,11 +1453,13 @@ class CLPSensor(SensorEntity):
 
         hourly = []
         fetch_days = max(1, min(2, int(self._get_hourly_days or 2)))
-        for i in range(1, fetch_days + 1):
-            from_date = datetime.datetime.now(self._timezone) + datetime.timedelta(days=-(fetch_days - i))
-            to_date = datetime.datetime.now(self._timezone) + datetime.timedelta(days=-(fetch_days - i - 1))
+        now = datetime.datetime.now(self._timezone)
 
-            if datetime.time(0, 0) <= datetime.datetime.now(self._timezone).time() < datetime.time(4, 0):
+        async def _fetch_day(day_idx: int) -> list[dict]:
+            from_date = now + datetime.timedelta(days=-(fetch_days - day_idx))
+            to_date = now + datetime.timedelta(days=-(fetch_days - day_idx - 1))
+
+            if datetime.time(0, 0) <= now.time() < datetime.time(4, 0):
                 from_date = from_date + datetime.timedelta(days=-1)
                 to_date = to_date + datetime.timedelta(days=-1)
 
@@ -1372,8 +1477,12 @@ class CLPSensor(SensorEntity):
                     "type": "Unit",
                 },
             )
+            return (response['data'] or {}).get('results') or []
 
-            results = (response['data'] or {}).get('results') or []
+        day_batches = await asyncio.gather(
+            *(_fetch_day(i) for i in range(1, fetch_days + 1))
+        )
+        for i, results in enumerate(day_batches, start=1):
             if results:
                 if i == fetch_days and (self._type == '' or self._type.upper() == 'HOURLY'):
                     self._state_data_type = 'HOURLY'
@@ -1390,7 +1499,7 @@ class CLPSensor(SensorEntity):
                                 'kwh': safe_float(row.get('kwhTotal')),
                             })
 
-                self._hourly_task_last_fetch_time = datetime.datetime.now(self._timezone)
+        self._hourly_last_fetch_time = datetime.datetime.now(self._timezone)
 
         if self._get_hourly and hourly:
             self._hourly = sorted(hourly, key=lambda x: x['start'] or datetime.datetime.min, reverse=True)
@@ -1470,9 +1579,11 @@ class CLPSensor(SensorEntity):
     async def renewable_get_hourly(self):
         hourly = []
         fetch_days = max(1, min(2, int(self._get_hourly_days or 2)))
-        for i in range(1, fetch_days + 1):
-            start_date = datetime.datetime.now(self._timezone) + datetime.timedelta(days=-(fetch_days - i))
-            if datetime.time(0, 0) <= datetime.datetime.now(self._timezone).time() < datetime.time(4, 0):
+        now = datetime.datetime.now(self._timezone)
+
+        async def _fetch_day(day_idx: int) -> list[dict]:
+            start_date = now + datetime.timedelta(days=-(fetch_days - day_idx))
+            if datetime.time(0, 0) <= now.time() < datetime.time(4, 0):
                 start_date = start_date + datetime.timedelta(days=-1)
 
             response = await self.api_request(
@@ -1487,8 +1598,12 @@ class CLPSensor(SensorEntity):
                     "startDate": start_date.strftime("%m/%d/%Y"),
                 },
             )
+            return (response.get('data') or {}).get('consumptionData') or []
 
-            consumption_data = (response.get('data') or {}).get('consumptionData') or []
+        day_batches = await asyncio.gather(
+            *(_fetch_day(i) for i in range(1, fetch_days + 1))
+        )
+        for i, consumption_data in enumerate(day_batches, start=1):
             if consumption_data:
                 if i == fetch_days and (self._type == '' or self._type.upper() == 'HOURLY'):
                     for row in sorted(consumption_data, key=lambda x: x.get('startdate') or '', reverse=True):
@@ -1506,7 +1621,7 @@ class CLPSensor(SensorEntity):
                         'kwh': safe_float(row.get('kwhtotal')),
                     })
 
-                self._hourly_task_last_fetch_time = datetime.datetime.now(self._timezone)
+        self._hourly_last_fetch_time = datetime.datetime.now(self._timezone)
 
         if hourly:
             self._hourly = sorted(hourly, key=lambda x: x['start'] or datetime.datetime.min, reverse=True)
@@ -1522,6 +1637,10 @@ class CLPSensor(SensorEntity):
             self._error = str(e)
             self._fatal_error = True
             _LOGGER.error("%s: fatal auth error; integration stopped.", self._name)
+        finally:
+            for sub in getattr(self, "_sub_sensors", []):
+                if getattr(sub, "hass", None):
+                    sub.async_write_ha_state()
 
     async def _fetch_all(self) -> None:
         if not self._access_token:
@@ -1530,35 +1649,51 @@ class CLPSensor(SensorEntity):
 
         if self._sensor_type == 'main':
             now = datetime.datetime.now(self._timezone)
-            if not self._tariff_last_fetch_time or (now.year, now.month) != self._latest_tariff.get("year_month"):
-                await self.async_fetch_monthly_tariff()
+            initial_tasks = []
+            tariff_needs_sync = (
+                not self._tariff_last_fetch_time
+                or (now.year, now.month) != self._latest_tariff.get("year_month")
+                or (
+                    not self._latest_tariff.get("last_synced")
+                    and now > self._tariff_last_fetch_time + HOURLY_TASK_INTERVAL
+                )
+            )
+            if tariff_needs_sync:
+                initial_tasks.append(self.async_fetch_monthly_tariff())
 
             if not self._account_last_fetch_time or not self._account_number:
                 if not self._account_number or self._get_acct:
                     _LOGGER.debug("[SENSOR UPDATE] Fetching account detail.")
-                    await self.main_get_account_detail()
+                    initial_tasks.append(self.main_get_account_detail())
+
+            if initial_tasks:
+                await asyncio.gather(*initial_tasks)
 
             if not self._account_number:
                 _LOGGER.debug("%s: no account number; skipping data fetch this cycle.", self._name)
                 return
 
+            summary_tasks = []
             if self._get_bill and (
                 not self._bill_last_fetch_time or now > self._bill_last_fetch_time + DAILY_TASK_INTERVAL
             ):
                 _LOGGER.debug("[SENSOR UPDATE] Fetching bill.")
-                await self.main_get_bill()
+                summary_tasks.append(self.main_get_bill())
 
             if self._get_estimation and (
                 not self._estimation_last_fetch_time or now > self._estimation_last_fetch_time + DAILY_TASK_INTERVAL
             ):
                 _LOGGER.debug("[SENSOR UPDATE] Fetching estimation.")
-                await self.main_get_estimation()
+                summary_tasks.append(self.main_get_estimation())
 
             if (self._get_bimonthly or self._type.upper() == 'BIMONTHLY') and (
                 not self._bimonthly_last_fetch_time or now > self._bimonthly_last_fetch_time + DAILY_TASK_INTERVAL
             ):
                 _LOGGER.debug("[SENSOR UPDATE] Fetching bimonthly.")
-                await self.main_get_bimonthly()
+                summary_tasks.append(self.main_get_bimonthly())
+
+            if summary_tasks:
+                await asyncio.gather(*summary_tasks)
 
             if (self._get_daily or self._type.upper() == 'DAILY') and (
                 not self._daily_last_fetch_time or now > self._daily_last_fetch_time + DAILY_TASK_INTERVAL
@@ -1582,24 +1717,24 @@ class CLPSensor(SensorEntity):
                 _LOGGER.debug("%s: no account number; skipping renewable data fetch.", self._name)
                 return
 
+            res_tasks = []
             if not self._bimonthly_last_fetch_time or now > self._bimonthly_last_fetch_time + DAILY_TASK_INTERVAL:
                 _LOGGER.debug("[SENSOR UPDATE] Fetching renewable bimonthly.")
-                await self.renewable_get_bimonthly()
+                res_tasks.append(self.renewable_get_bimonthly())
 
             if not self._daily_last_fetch_time or now > self._daily_last_fetch_time + DAILY_TASK_INTERVAL:
                 _LOGGER.debug("[SENSOR UPDATE] Fetching renewable daily.")
-                await self.renewable_get_daily()
+                res_tasks.append(self.renewable_get_daily())
 
             if not self._hourly_last_fetch_time or now > self._hourly_last_fetch_time + HOURLY_TASK_INTERVAL:
                 _LOGGER.debug("[SENSOR UPDATE] Fetching renewable hourly.")
-                await self.renewable_get_hourly()
+                res_tasks.append(self.renewable_get_hourly())
+
+            if res_tasks:
+                await asyncio.gather(*res_tasks)
 
         if self._type == '' and self._state_data_type is not None:
             self._type = self._state_data_type
-
-        for sub in getattr(self, "_sub_sensors", []):
-            if getattr(sub, "hass", None):
-                sub.async_write_ha_state()
 
 
 class CLPSubSensor(SensorEntity):

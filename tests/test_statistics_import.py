@@ -133,17 +133,22 @@ class TestStatisticsImport(unittest.TestCase):
         self.assertEqual(res8["total"], 260.40)
         self.assertEqual(res8["basic_tariff"], 200.00)
 
-        # Test Case 9: parse_comma_floats (English and Chinese commas)
+        # Test Case 9: parse_comma_floats (English and Chinese commas, finite checks)
         self.assertEqual(parse_comma_floats("0.945, 1.079, 1.237"), [0.945, 1.079, 1.237])
         self.assertEqual(parse_comma_floats("0.945，1.079，1.237"), [0.945, 1.079, 1.237])
         self.assertEqual(parse_comma_floats([400, 600, 800]), [400.0, 600.0, 800.0])
         self.assertIsNone(parse_comma_floats(""))
         self.assertIsNone(parse_comma_floats(None))
         self.assertIsNone(parse_comma_floats("abc, def"))
+        self.assertIsNone(parse_comma_floats("1.0, inf"))
+        self.assertIsNone(parse_comma_floats("nan, 1.0"))
 
-        # Test Case 10: days <= 0 defensive boundary
+        # Test Case 10: days <= 0 and negative kwh defensive boundaries
         res10 = calculate_residential_bill(100.0, 0, 47.4)
         self.assertGreater(res10["total"], 0)
+        res11 = calculate_residential_bill(-50.0, 60, 47.4)
+        self.assertEqual(res11["total"], 40.0)
+        self.assertEqual(res11["rebate"], 0.0)
 
     def test_reconcile_tariff_tiers(self):
         # 1. Default (None, None): returns 7 rates and 6 limits

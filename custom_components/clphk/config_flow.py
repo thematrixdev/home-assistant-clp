@@ -358,13 +358,21 @@ class CLPHKOptionsFlowHandler(config_entries.OptionsFlow):
                     for k, v in user_input.items()
                     if k not in (CONF_COMBINED_TOKENS, CONF_ACCESS_TOKEN, CONF_REFRESH_TOKEN)
                 }
+                clean_name = (clean_options.get(CONF_NAME) or "").strip() or DEFAULT_NAME
+                clean_options[CONF_NAME] = clean_name
+
+                update_kwargs: dict[str, Any] = {}
                 if new_access_token and new_refresh_token:
                     new_data = dict(self.config_entry.data)
                     new_data[CONF_ACCESS_TOKEN] = new_access_token
                     new_data[CONF_REFRESH_TOKEN] = new_refresh_token
+                    update_kwargs["data"] = new_data
+                if clean_name != self.config_entry.title:
+                    update_kwargs["title"] = clean_name
+                if update_kwargs:
                     self.hass.config_entries.async_update_entry(
                         self.config_entry,
-                        data=new_data,
+                        **update_kwargs,
                     )
 
                 return self.async_create_entry(title="", data=clean_options)
@@ -434,7 +442,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain="clphk"):
             if not act or not rct:
                 return await self.async_step_tokens()
 
-            name = (user_input.get(CONF_NAME) or DEFAULT_NAME).strip()
+            name = (user_input.get(CONF_NAME) or "").strip() or DEFAULT_NAME
             data = {
                 **user_input,
                 CONF_NAME: name,

@@ -3,7 +3,9 @@ from __future__ import annotations
 import base64
 import datetime
 import json
+import math
 import re
+from typing import Any
 
 CONF_DOMAIN = 'clphk'
 
@@ -183,13 +185,21 @@ def parse_comma_floats(value: Any) -> list[float] | None:
         res = []
         for x in value:
             try:
-                res.append(float(x))
+                val = float(x)
+                if math.isfinite(val):
+                    res.append(val)
             except (ValueError, TypeError):
                 continue
         return res if res else None
     try:
         clean_str = str(value).replace("，", ",")
-        parts = [float(x.strip()) for x in clean_str.split(",") if x.strip()]
+        parts = []
+        for x in clean_str.split(","):
+            if x.strip():
+                val = float(x.strip())
+                if not math.isfinite(val):
+                    return None
+                parts.append(val)
         return parts if parts else None
     except (ValueError, TypeError):
         return None
@@ -211,13 +221,29 @@ def reconcile_tariff_tiers(
     - If custom limits are provided without custom rates, the expected tiers N = len(custom_limits) + 1,
       and rates are adapted from base_rates.
     """
-    fallback_rates = [round(float(r), 4) for r in (base_rates or DEFAULT_TIER_RATES) if float(r) > 0] or list(DEFAULT_TIER_RATES)
-    fallback_limits = [float(lim) for lim in (base_limits if base_limits is not None else DEFAULT_TIER_LIMITS) if float(lim) > 0]
+    fallback_rates = [
+        round(float(r), 4)
+        for r in (base_rates or DEFAULT_TIER_RATES)
+        if math.isfinite(float(r)) and float(r) > 0
+    ] or list(DEFAULT_TIER_RATES)
+    fallback_limits = [
+        float(lim)
+        for lim in (base_limits if base_limits is not None else DEFAULT_TIER_LIMITS)
+        if math.isfinite(float(lim)) and float(lim) > 0
+    ]
     if base_limits is None and not fallback_limits:
         fallback_limits = list(DEFAULT_TIER_LIMITS)
 
-    user_rates = [round(float(r), 4) for r in custom_rates if float(r) > 0] if custom_rates else []
-    user_limits = [float(lim) for lim in custom_limits if float(lim) > 0] if custom_limits else []
+    user_rates = [
+        round(float(r), 4)
+        for r in custom_rates
+        if math.isfinite(float(r)) and float(r) > 0
+    ] if custom_rates else []
+    user_limits = [
+        float(lim)
+        for lim in custom_limits
+        if math.isfinite(float(lim)) and float(lim) > 0
+    ] if custom_limits else []
 
     # 1. Determine rates
     if user_rates:
@@ -273,6 +299,7 @@ def calculate_residential_bill(
     Adaptive progressive tiers (scaled by days/60 when days not in 55..65):
     - Automatically harmonizes arbitrary N tiers (from CLP official API or custom input).
     """
+    kwh = max(0.0, float(kwh or 0.0))
     if custom_fixed_rate is not None and custom_fixed_rate > 0:
         net_dollars = round(max(0.0, kwh * custom_fixed_rate - subsidy), 2)
         return {
@@ -292,11 +319,14 @@ def calculate_residential_bill(
         custom_rates=tier_rates,
         custom_limits=tier_limits,
     )
-    # If rates are provided in HKD/kWh (< 10), convert to cents for internal calculation
-    calc_rates = [(r * 100.0 if r < 10.0 else r) for r in calc_rates_raw]
+    # If rates are provided in HKD/kWh (< 10), convert uniformly to cents for internal calculation
+    if calc_rates_raw and max(calc_rates_raw) < 10.0:
+        calc_rates = [r * 100.0 for r in calc_rates_raw]
+    else:
+        calc_rates = list(calc_rates_raw)
     scaled_limits = [lim * scale for lim in raw_limits]
 
-    remaining = max(0.0, float(kwh))
+    remaining = kwh
     basic_tariff_cents = 0.0
     for limit, rate in zip(scaled_limits, calc_rates):
         take = min(remaining, limit)
