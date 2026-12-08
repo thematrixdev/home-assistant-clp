@@ -29,6 +29,7 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
+    CONF_CA_NUMBER,
     CONF_COMBINED_TOKENS,
     CONF_CUSTOM_FIXED_RATE,
     CONF_CUSTOM_FUEL_CENTS,
@@ -154,6 +155,7 @@ def _build_setup_schema(defaults: dict[str, Any]) -> vol.Schema:
                 CONF_NAME,
                 default=str(defaults.get(CONF_NAME, DEFAULT_NAME) or DEFAULT_NAME),
             ): TextSelector(TextSelectorConfig()),
+            vol.Optional(CONF_CA_NUMBER): TextSelector(TextSelectorConfig()),
             # 1. Electricity Tariff & Cost Configuration
             vol.Optional(
                 CONF_CUSTOM_FIXED_RATE,
@@ -276,11 +278,13 @@ def _classify_access_token_error(status: int, body: str) -> str:
     return "invalid_auth"
 
 
-async def _validate_access_token(token: str, timeout: int = 30) -> tuple[str | None, str]:
-    """Return (normalized token, error key)."""
+async def _validate_access_token(
+    token: str, timeout: int = 30
+) -> tuple[str | None, str, set[str]]:
+    """Return the normalized token, error key, and available CA numbers."""
     normalized, format_error = _normalize_token(token)
     if not normalized:
-        return None, format_error
+        return None, format_error, set()
 
     last_error = "invalid_auth"
     headers = {
@@ -298,13 +302,17 @@ async def _validate_access_token(token: str, timeout: int = 30) -> tuple[str | N
         body = response.text or ""
         status = response.status_code
         if status != 200:
-            return None, _classify_access_token_error(status, body)
+            return None, _classify_access_token_error(status, body), set()
         data = json.loads(body)
         if isinstance(data, dict) and isinstance(data.get("data"), list):
-            return normalized, ""
+            return normalized, "", {
+                str(account["caNo"]).strip()
+                for account in data["data"]
+                if isinstance(account, dict) and account.get("caNo") is not None
+            }
     except Exception:
         last_error = "cannot_connect"
-    return None, last_error
+    return None, last_error, set()
 
 
 class CLPHKOptionsFlowHandler(config_entries.OptionsFlow):
@@ -338,7 +346,7 @@ class CLPHKOptionsFlowHandler(config_entries.OptionsFlow):
                     errors["base"] = "token_format_invalid"
                 else:
                     timeout = int(user_input.get(CONF_TIMEOUT) or defaults.get(CONF_TIMEOUT) or 30)
-                    norm_act, error_key = await _validate_access_token(
+                    norm_act, error_key, _ = await _validate_access_token(
                         token=act_input,
                         timeout=timeout,
                     )
@@ -394,6 +402,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain="clphk"):
 
     def __init__(self) -> None:
         self._pending: dict[str, Any] = {}
+        self._ca_numbers: set[str] = set()
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         if user_input is not None:
@@ -413,7 +422,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain="clphk"):
             else:
                 access_token_input = user_input.get(CONF_ACCESS_TOKEN)
                 refresh_token_input = user_input.get(CONF_REFRESH_TOKEN)
-            normalized_access_token, error_key = await _validate_access_token(
+            normalized_access_token, error_key, ca_numbers = await _validate_access_token(
                 token=access_token_input,
                 timeout=30,
             )
@@ -427,6 +436,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain="clphk"):
                 else:
                     self._pending[CONF_ACCESS_TOKEN] = normalized_access_token
                     self._pending[CONF_REFRESH_TOKEN] = normalized_refresh_token
+                    self._ca_numbers = ca_numbers
                     return await self.async_step_options()
 
         return self.async_show_form(
@@ -436,25 +446,36 @@ class ConfigFlow(config_entries.ConfigFlow, domain="clphk"):
         )
 
     async def async_step_options(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
         if user_input is not None:
             act = self._pending.get(CONF_ACCESS_TOKEN)
             rct = self._pending.get(CONF_REFRESH_TOKEN)
             if not act or not rct:
                 return await self.async_step_tokens()
 
-            name = (user_input.get(CONF_NAME) or "").strip() or DEFAULT_NAME
-            data = {
-                **user_input,
-                CONF_NAME: name,
-                CONF_ACCESS_TOKEN: act,
-                CONF_REFRESH_TOKEN: rct,
-            }
-            return self.async_create_entry(title=name, data=data)
+            ca_number = (user_input.get(CONF_CA_NUMBER) or "").strip()
+            if ca_number and ca_number not in self._ca_numbers:
+                errors[CONF_CA_NUMBER] = "ca_not_found"
+            else:
+                name = (user_input.get(CONF_NAME) or "").strip() or DEFAULT_NAME
+                data = {
+                    **user_input,
+                    CONF_NAME: name,
+                    CONF_ACCESS_TOKEN: act,
+                    CONF_REFRESH_TOKEN: rct,
+                }
+                if ca_number:
+                    data[CONF_CA_NUMBER] = ca_number
+                else:
+                    data.pop(CONF_CA_NUMBER, None)
+                return self.async_create_entry(title=name, data=data)
 
         return self.async_show_form(
             step_id="options",
-            data_schema=_build_setup_schema({}),
-            errors={},
+            data_schema=self.add_suggested_values_to_schema(
+                _build_setup_schema({}), user_input
+            ),
+            errors=errors,
         )
 
 
@@ -477,7 +498,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain="clphk"):
             if not access_token_input or not refresh_token_input:
                 errors["base"] = "token_format_invalid"
             else:
-                normalized_access_token, error_key = await _validate_access_token(
+                normalized_access_token, error_key, _ = await _validate_access_token(
                     token=access_token_input,
                     timeout=30,
                 )

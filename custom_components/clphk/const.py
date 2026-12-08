@@ -416,6 +416,7 @@ def calculate_tier_consumption(
         "breakdown": {f"tier_{i+1}": tier_used[i] for i in range(len(tier_used))},
     }
 
+CONF_CA_NUMBER = "ca_number"
 CONF_GET_ACCT = 'get_account'
 CONF_GET_BILL = 'get_bill'
 CONF_GET_ESTIMATION = 'get_estimation'
