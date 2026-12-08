@@ -74,6 +74,8 @@ Seamlessly sync electricity bills, current cycle estimations, progressive tiered
 
 ### Configuration Flow
 
+During setup, optionally enter the **Contract Account (CA) Number** for the property you want to sync. Leave it blank for the existing default (the first active account). A number not linked to the signed-in account is rejected; if a configured account is no longer returned later, the integration does not switch to another account. Explicitly configured accounts use separate long-term statistics, so select the new source in the Energy Dashboard if you switch from a default-account setup.
+
 1. Go to **Settings** ➔ **Devices & Services** ➔ **Add Integration**.
 2. Search and select **CLPHK**.
 3. **Step 1 (Guide)**: Read the token retrieval instructions and click **Next**.

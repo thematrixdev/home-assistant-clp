@@ -185,6 +185,39 @@ class TestStartupAndConcurrency(unittest.IsolatedAsyncioTestCase):
         # 1 main + 10 sub-sensors + 1 renewable = 12 entities
         self.assertEqual(len(entities), 12)
 
+    async def test_contract_account_selection(self):
+        hass, _, _ = self._make_hass_and_entry()
+        accounts = [
+            {"caNo": "001", "status": "INACTIVE"},
+            {"caNo": "002", "status": "ACTIVE"},
+            {"caNo": "003", "status": "ACTIVE"},
+        ]
+        for ca_number, expected in ((None, "002"), ("003", "003"), ("999", None)):
+            with self.subTest(ca_number=ca_number):
+                add_entities = MagicMock()
+                await sensor_mod.async_setup_platform(
+                    hass,
+                    {},
+                    add_entities,
+                    discovery_info={
+                        "entry_id": "test_entry_123",
+                        "ca_number": ca_number,
+                        "renewable_energy_sensor_enable": True,
+                    },
+                )
+                entities = add_entities.call_args.args[0]
+                for sensor in (entities[0], entities[-1]):
+                    sensor.api_request = AsyncMock(return_value={"data": accounts})
+                    if expected is None:
+                        sensor.async_fetch_monthly_tariff = AsyncMock()
+                        with self.assertLogs(sensor_mod.__name__, level="ERROR"):
+                            await sensor.async_update()
+                        self.assertIsNone(sensor._account)
+                        self.assertEqual(sensor.api_request.await_count, 1)
+                    else:
+                        await sensor.main_get_account_detail()
+                    self.assertEqual(sensor._account_number, expected)
+
     async def test_added_to_hass_schedules_background_task_and_cancel_on_remove(self):
         hass, entry, created_bg_tasks = self._make_hass_and_entry()
         sensor = sensor_mod.CLPSensor(

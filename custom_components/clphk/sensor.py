@@ -53,6 +53,7 @@ from .const import (
     parse_refresh_tokens,
     reconcile_tariff_tiers,
     safe_float,
+    CONF_CA_NUMBER,
     CONF_GET_ACCT,
     CONF_GET_BILL,
     CONF_GET_ESTIMATION,
@@ -126,6 +127,7 @@ async def async_setup_platform(
         sensor_type="main",
         name=main_name,
         unique_id_name=unique_id_name,
+        ca_number=discovery_info.get(CONF_CA_NUMBER),
         timeout=int(float(discovery_info.get(CONF_TIMEOUT, 30) or 30)),
         type=discovery_info.get(CONF_TYPE, ""),
         get_acct=discovery_info.get(CONF_GET_ACCT, False),
@@ -187,6 +189,7 @@ async def async_setup_platform(
             sensor_type="renewable_energy",
             name=res_name,
             unique_id_name=res_uid_name,
+            ca_number=discovery_info.get(CONF_CA_NUMBER),
             timeout=int(float(discovery_info.get(CONF_TIMEOUT, 30) or 30)),
             type=discovery_info.get(CONF_RES_TYPE, discovery_info.get(CONF_TYPE, "")),
             get_acct=False,
@@ -279,6 +282,7 @@ class CLPSensor(SensorEntity):
         custom_tier_limits: str | list[float] | None = None,
         entry_id: str | None = None,
         unique_id_name: str | None = None,
+        ca_number: str | None = None,
     ) -> None:
         _LOGGER.debug("[SENSOR INIT] type=%s, name=%s, entry_id=%s", sensor_type, name, entry_id)
         self.hass = hass
@@ -287,6 +291,11 @@ class CLPSensor(SensorEntity):
         self._timeout = timeout
         self._type = type or ""
         self._entry_id = entry_id
+        self._configured_ca_number = ca_number
+        self._statistics_prefix = f"{DOMAIN}:{sensor_type}"
+        if ca_number and entry_id:
+            # Keep explicit accounts separate from legacy statistics and other entries.
+            self._statistics_prefix += f"_{entry_id.lower()}"
         self._get_acct = get_acct
         self._get_bill = get_bill
         self._get_estimation = get_estimation
@@ -949,7 +958,7 @@ class CLPSensor(SensorEntity):
         if not hourly_records:
             return
 
-        statistic_id = f"{DOMAIN}:{self._sensor_type}_hourly_energy"
+        statistic_id = f"{self._statistics_prefix}_hourly_energy"
 
         # 1. Deduplicate per hour in UTC
         raw_by_utc: dict[datetime.datetime, float] = {}
@@ -1031,7 +1040,7 @@ class CLPSensor(SensorEntity):
 
         # Import hourly cost statistics
         effective_rate = self.get_effective_tariff_rate()
-        statistic_cost_id = f"{DOMAIN}:{self._sensor_type}_hourly_cost"
+        statistic_cost_id = f"{self._statistics_prefix}_hourly_cost"
         base_cost_sum = 0.0
         try:
             last_cost_stats = await get_instance(self.hass).async_add_executor_job(
@@ -1091,7 +1100,7 @@ class CLPSensor(SensorEntity):
         if not daily_records:
             return
 
-        statistic_id = f"{DOMAIN}:{self._sensor_type}_daily_energy"
+        statistic_id = f"{self._statistics_prefix}_daily_energy"
 
         daily_by_utc: dict[datetime.datetime, float] = {}
         for record in daily_records:
@@ -1170,7 +1179,7 @@ class CLPSensor(SensorEntity):
 
         # Import daily cost statistics
         effective_rate = self.get_effective_tariff_rate()
-        statistic_cost_id = f"{DOMAIN}:{self._sensor_type}_daily_cost"
+        statistic_cost_id = f"{self._statistics_prefix}_daily_cost"
         base_cost_sum = 0.0
         try:
             last_cost_stats = await get_instance(self.hass).async_add_executor_job(
@@ -1234,20 +1243,32 @@ class CLPSensor(SensorEntity):
                 "Authorization": self._access_token,
             },
         )
-        active_accounts = [
-            item for item in (response.get('data') or [])
-            if str(item.get('status', '')).upper() == 'ACTIVE'
-        ]
-        if not active_accounts:
-            active_accounts = response.get('data') or []
-
-        if len(active_accounts) > 1 and not self._multi_account_warned:
-            _LOGGER.warning(
-                "%s: login has %d active CLP accounts; only the first is reported.",
-                self._name, len(active_accounts),
+        accounts = response.get("data") or []
+        if self._configured_ca_number:
+            active_data = next(
+                (
+                    item for item in accounts
+                    if item.get("caNo") is not None
+                    and str(item["caNo"]).strip() == self._configured_ca_number
+                ),
+                None,
             )
-            self._multi_account_warned = True
-        active_data = next(iter(active_accounts), None)
+            if active_data is None:
+                self._account_number = None
+                self._account = None
+                raise ValueError("Configured CLP contract account was not returned by the API")
+        else:
+            active_accounts = [
+                item for item in accounts
+                if str(item.get('status', '')).upper() == 'ACTIVE'
+            ] or accounts
+            if len(active_accounts) > 1 and not self._multi_account_warned:
+                _LOGGER.warning(
+                    "%s: login has %d active CLP accounts; only the first is reported.",
+                    self._name, len(active_accounts),
+                )
+                self._multi_account_warned = True
+            active_data = next(iter(active_accounts), None)
         ca_no = active_data.get('caNo') if active_data else None
         if not ca_no:
             self._account_number = None
