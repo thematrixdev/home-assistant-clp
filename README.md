@@ -89,11 +89,12 @@ Seamlessly sync electricity bills, current cycle estimations, progressive tiered
 3. Press **F12** (or right-click anywhere and click **Inspect**) to open DevTools.
 4. Go to the **Console** tab, paste and press Enter:
    ```javascript
-   console.log("Access Token:\n" + localStorage.getItem("act") + "\n\nRefresh Token:\n" + localStorage.getItem("rct"));
+   copy(JSON.stringify({act: localStorage.getItem("act"), rct: localStorage.getItem("rct")}))
    ```
-5. Copy the entire printed text output.
+5. Tokens are copied to your clipboard automatically (`undefined` return value is normal).
+   *(Fallback: if your clipboard is empty, run `JSON.stringify({act: localStorage.getItem("act"), rct: localStorage.getItem("rct")})` and copy the displayed output line directly — Safari/Chrome lines ending with `= $2` are also supported.)*
 6. **Close the Incognito window directly** (**DO NOT click "Sign Out"**).
-7. Return to Home Assistant and paste the text into the **"Paste All Tokens (One-Click)"** box.
+7. Return to Home Assistant and paste directly into the **"Paste All Tokens (One-Click)"** box.
 
 > ⚠️ **CRITICAL WARNING**: **Never click "Sign Out"** on the CLP website. Signing out immediately revokes your Refresh Token on CLP servers. Simply close the browser window or tab.
 
@@ -104,8 +105,9 @@ Seamlessly sync electricity bills, current cycle estimations, progressive tiered
 ### One-Click Paste & Token Formats
 
 The setup dialog automatically recognizes and parses:
-- Console outputs with `Access Token:` and `Refresh Token:` labels
 - Single JSON object containing `act`/`rct` or `access_token`/`refresh_token`
+- Escaped browser console string literals (including Safari/Chrome output ending with `= $2`)
+- Console outputs with `Access Token:` and `Refresh Token:` labels
 - Separate JSON objects `{"data":"...","time":...,"expire":"..."}`
 - Plain Base64 token strings
 

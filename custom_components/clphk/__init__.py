@@ -2,10 +2,12 @@ import asyncio
 import logging
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from .const import (
     CONF_DOMAIN,
+    get_reauth_notification,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -48,18 +50,45 @@ async def async_setup(hass: HomeAssistant, config: dict):
 
 
 async def async_setup_entry(hass: HomeAssistant, entry):
+    access_token = (entry.data.get("access_token") or "").strip()
+    refresh_token = (entry.data.get("refresh_token") or "").strip()
+    if not access_token or not refresh_token:
+        title, message = get_reauth_notification(
+            getattr(getattr(hass, "config", None), "language", None),
+            entry.title or "CLP",
+        )
+        try:
+            await hass.services.async_call(
+                "persistent_notification",
+                "create",
+                {
+                    "title": title,
+                    "message": message,
+                    "notification_id": f"clphk_auth_failed_{entry.entry_id}",
+                },
+                blocking=False,
+            )
+        except Exception:
+            _LOGGER.debug("Could not create persistent notification during reauth setup check.")
+        raise ConfigEntryAuthFailed(
+            "CLP credentials are missing or expired. Please re-authenticate your CLP account."
+        )
+
     hass.data.setdefault(CONF_DOMAIN, {})
     hass.data[CONF_DOMAIN][entry.entry_id] = {
-        "access_token": entry.data.get("access_token"),
-        "refresh_token": entry.data.get("refresh_token"),
+        "access_token": access_token,
+        "refresh_token": refresh_token,
         "access_token_expiry_time": entry.data.get("access_token_expiry_time"),
         "token_lock": asyncio.Lock(),
+        "auth_fail_count": 0,
+        "last_auth_fail_ts": None,
+        "fatal_notified": False,
         "sensors": [],
         "options": dict(entry.options),
     }
     # Keep top-level keys for backwards compatibility with any external calls
-    hass.data[CONF_DOMAIN]["access_token"] = entry.data.get("access_token")
-    hass.data[CONF_DOMAIN]["refresh_token"] = entry.data.get("refresh_token")
+    hass.data[CONF_DOMAIN]["access_token"] = access_token
+    hass.data[CONF_DOMAIN]["refresh_token"] = refresh_token
     hass.data[CONF_DOMAIN]["access_token_expiry_time"] = entry.data.get("access_token_expiry_time")
     hass.data[CONF_DOMAIN]["token_lock"] = hass.data[CONF_DOMAIN][entry.entry_id]["token_lock"]
 
@@ -68,6 +97,16 @@ async def async_setup_entry(hass: HomeAssistant, entry):
 
     await hass.config_entries.async_forward_entry_setups(entry, ["sensor"])
     await _async_cleanup_orphaned_devices(hass, entry.entry_id)
+
+    try:
+        await hass.services.async_call(
+            "persistent_notification",
+            "dismiss",
+            {"notification_id": f"clphk_auth_failed_{entry.entry_id}"},
+            blocking=False,
+        )
+    except Exception:
+        pass
     return True
 
 

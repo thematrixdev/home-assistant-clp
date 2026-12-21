@@ -36,6 +36,7 @@ from .const import (
     CONF_CUSTOM_SUBSIDY,
     CONF_CUSTOM_TIER_RATES,
     CONF_CUSTOM_TIER_LIMITS,
+    CONF_DOMAIN,
     CONF_GET_ACCT,
     CONF_GET_BILL,
     CONF_GET_BIMONTHLY,
@@ -362,7 +363,8 @@ class CLPHKOptionsFlowHandler(config_entries.OptionsFlow):
                 clean_options[CONF_NAME] = clean_name
 
                 update_kwargs: dict[str, Any] = {}
-                if new_access_token and new_refresh_token:
+                tokens_updated = bool(new_access_token and new_refresh_token)
+                if tokens_updated:
                     new_data = dict(self.config_entry.data)
                     new_data[CONF_ACCESS_TOKEN] = new_access_token
                     new_data[CONF_REFRESH_TOKEN] = new_refresh_token
@@ -373,6 +375,13 @@ class CLPHKOptionsFlowHandler(config_entries.OptionsFlow):
                     self.hass.config_entries.async_update_entry(
                         self.config_entry,
                         **update_kwargs,
+                    )
+
+                options_unchanged = clean_options == dict(self.config_entry.options)
+                entry_not_loaded = self.config_entry.entry_id not in self.hass.data.get(CONF_DOMAIN, {})
+                if tokens_updated and (options_unchanged or entry_not_loaded):
+                    self.hass.async_create_task(
+                        self.hass.config_entries.async_reload(self.config_entry.entry_id)
                     )
 
                 return self.async_create_entry(title="", data=clean_options)

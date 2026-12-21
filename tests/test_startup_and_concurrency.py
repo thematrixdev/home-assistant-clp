@@ -70,8 +70,12 @@ def _install_stubs_if_needed() -> None:
         {"relativedelta": lambda **kw: datetime.timedelta(days=30 * kw.get("months", 0))},
     )
 
+    class _ConfigEntryAuthFailed(Exception):
+        pass
+
     _ensure_mod("homeassistant")
     _ensure_mod("homeassistant.core", {"HomeAssistant": object})
+    _ensure_mod("homeassistant.exceptions", {"ConfigEntryAuthFailed": _ConfigEntryAuthFailed})
     _ensure_mod("homeassistant.config_entries", {"ConfigEntry": object})
     _ensure_mod(
         "homeassistant.const",
@@ -118,9 +122,20 @@ def _install_stubs_if_needed() -> None:
 
     _ensure_mod("homeassistant.util", {"Throttle": _passthrough_throttle})
 
+    if not hasattr(asyncio, "timeout"):
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def _dummy_timeout(_secs):
+            yield
+
+        asyncio.timeout = _dummy_timeout  # type: ignore[attr-defined]
+
 
 _install_stubs_if_needed()
+init_mod = importlib.import_module("custom_components.clphk")
 sensor_mod = importlib.import_module("custom_components.clphk.sensor")
+from homeassistant.exceptions import ConfigEntryAuthFailed  # noqa: E402
 
 
 def tearDownModule() -> None:  # noqa: N802
@@ -411,6 +426,157 @@ class TestStartupAndConcurrency(unittest.IsolatedAsyncioTestCase):
         )
         with patch.object(sensor_mod, "async_add_external_statistics", side_effect=KeyError("recorder")):
             sensor._safe_add_external_statistics({}, [])
+
+    async def test_api_request_refreshes_on_401_and_recovers(self):
+        hass, entry, _ = self._make_hass_and_entry()
+        hass.services.async_call = AsyncMock()
+        sensor = sensor_mod.CLPSensor(
+            hass=hass,
+            sensor_type="main",
+            name="CLP",
+            timeout=30,
+            entry_id="test_entry_123",
+        )
+
+        responses = [
+            MagicMock(status_code=401, text='{"code": 401, "message": "unauthorized"}'),
+            # Refresh immediate attempt 1 fails with 500, attempt 2 succeeds with 200
+            MagicMock(status_code=500, text="temporary glitch"),
+            MagicMock(status_code=200, text='{"data":{"access_token":"new-acc","refresh_token":"new-ref","expires_in":3600}}'),
+            # Retried data request succeeds
+            MagicMock(status_code=200, text='{"data":{"ok":true}}', json=lambda: {"data": {"ok": True}}),
+        ]
+
+        class _FakeSeqSession:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def request(self, *args, **kwargs):
+                return responses.pop(0)
+
+        with (
+            patch.object(sensor_mod, "AsyncSession", side_effect=lambda: _FakeSeqSession()),
+            patch.object(sensor_mod, "REFRESH_RETRY_DELAY_SECONDS", 0.0),
+        ):
+            data = await sensor.api_request(
+                method="GET",
+                url="https://api.clp.com.hk/ts1/ms/consumption/info",
+                headers={"Authorization": "acc-token"},
+            )
+
+        self.assertEqual(data, {"data": {"ok": True}})
+        self.assertEqual(sensor._access_token, "new-acc")
+        self.assertEqual(sensor._refresh_token, "new-ref")
+        self.assertEqual(hass.data[sensor_mod.DOMAIN]["test_entry_123"]["auth_fail_count"], 0)
+        entry.async_start_reauth.assert_not_called()
+
+    async def test_refresh_retries_across_cycles_before_fatal_reauth(self):
+        hass, entry, _ = self._make_hass_and_entry()
+        entry.title = "CLP"
+        entry.data = {"access_token": "acc-token", "refresh_token": "ref-token"}
+        entry.async_start_reauth = MagicMock()
+        hass.services.async_call = AsyncMock()
+        sensor = sensor_mod.CLPSensor(
+            hass=hass,
+            sensor_type="main",
+            name="CLP",
+            timeout=30,
+            entry_id="test_entry_123",
+        )
+
+        class _Always401Session:
+            def __init__(self):
+                self.calls = 0
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def request(self, *args, **kwargs):
+                self.calls += 1
+                return MagicMock(status_code=401, text='{"message":"expired"}')
+
+        sess = _Always401Session()
+
+        with (
+            patch.object(sensor_mod, "AsyncSession", side_effect=lambda: sess),
+            patch.object(sensor_mod, "REFRESH_RETRY_DELAY_SECONDS", 0.0),
+        ):
+            # Cycle 1: 2 immediate attempts fail -> preserves tokens and raises RetryableAuthError
+            with self.assertRaises(sensor_mod.RetryableAuthError):
+                await sensor._refresh_access_token()
+
+            self.assertEqual(sess.calls, 2)
+            self.assertEqual(sensor._access_token, "acc-token")
+            self.assertEqual(sensor._refresh_token, "ref-token")
+            self.assertFalse(sensor._fatal_error)
+            entry.async_start_reauth.assert_not_called()
+
+            # Same cycle (within cooldown): concurrent caller skips duplicate HTTP hits
+            with self.assertRaises(sensor_mod.RetryableAuthError):
+                await sensor._refresh_access_token()
+            self.assertEqual(sess.calls, 2)
+
+            # Simulate next polling cycle (cooldown elapsed)
+            hass.data[sensor_mod.DOMAIN]["test_entry_123"]["last_auth_fail_ts"] -= 120.0
+
+            # Cycle 2: 2 more immediate attempts fail -> clears tokens, notifies, triggers native reauth
+            with self.assertRaises(sensor_mod.FatalAuthError):
+                await sensor._refresh_access_token()
+
+        self.assertEqual(sess.calls, 4)
+        self.assertTrue(sensor._fatal_error)
+        self.assertIsNone(sensor._access_token)
+        self.assertIsNone(sensor._refresh_token)
+        entry.async_start_reauth.assert_called_once_with(hass)
+        hass.services.async_call.assert_awaited()
+
+    async def test_setup_entry_raises_auth_failed_when_tokens_missing(self):
+        hass = MagicMock()
+        hass.data = {}
+        hass.services.async_call = AsyncMock()
+        entry = MagicMock()
+        entry.entry_id = "entry_missing_tok"
+        entry.title = "CLP"
+        entry.data = {"access_token": "", "refresh_token": ""}
+
+        with self.assertRaises(ConfigEntryAuthFailed):
+            await init_mod.async_setup_entry(hass, entry)
+
+        hass.services.async_call.assert_awaited_once()
+        call_args = hass.services.async_call.call_args[0]
+        self.assertEqual(call_args[0], "persistent_notification")
+        self.assertEqual(call_args[1], "create")
+
+    def test_reauth_notification_language_matching_and_english_fallback(self):
+        const_mod = importlib.import_module("custom_components.clphk.const")
+        self.assertEqual(const_mod.resolve_language("zh-Hans"), "zh-Hans")
+        self.assertEqual(const_mod.resolve_language("zh-CN"), "zh-Hans")
+        self.assertEqual(const_mod.resolve_language("zh-SG"), "zh-Hans")
+        self.assertEqual(const_mod.resolve_language("zh-Hant"), "zh-Hant")
+        self.assertEqual(const_mod.resolve_language("zh-HK"), "zh-Hant")
+        self.assertEqual(const_mod.resolve_language("zh-TW"), "zh-Hant")
+        self.assertEqual(const_mod.resolve_language("en"), "en")
+        self.assertEqual(const_mod.resolve_language("en-GB"), "en")
+        self.assertEqual(const_mod.resolve_language("ja"), "en")
+        self.assertEqual(const_mod.resolve_language(None), "en")
+
+        t_en, m_en = const_mod.get_reauth_notification("fr", "CLP")
+        self.assertIn("Authentication Required", t_en)
+        self.assertIn("copy(JSON.stringify(", m_en)
+
+        t_hant, m_hant = const_mod.get_reauth_notification("zh-HK", "CLP")
+        self.assertIn("需要重新登入驗證", t_hant)
+        self.assertIn("copy(JSON.stringify(", m_hant)
+
+        t_hans, m_hans = const_mod.get_reauth_notification("zh-CN", "CLP")
+        self.assertIn("需要重新登录验证", t_hans)
+        self.assertIn("copy(JSON.stringify(", m_hans)
 
 
 if __name__ == "__main__":

@@ -74,16 +74,26 @@ def parse_combined_tokens(raw_text: str) -> tuple[str | None, str | None]:
     if not raw_text or not raw_text.strip():
         return None, None
     text = raw_text.strip()
+    # Strip trailing browser console variable assignment (e.g. Safari/Chrome `= $2`).
+    text = re.sub(r"\s*=\s*\$\d+\s*$", "", text).strip()
 
-    try:
-        parsed = json.loads(text)
+    # Unwrap JSON / escaped JSON string literals (up to 2 passes) so
+    # direct copies like `"{\"act\":...}" = $2` parse seamlessly.
+    for _ in range(2):
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            break
         if isinstance(parsed, dict):
             act = parsed.get("act") or parsed.get("access_token") or parsed.get("accessToken")
             rct = parsed.get("rct") or parsed.get("refresh_token") or parsed.get("refreshToken")
             if act and rct:
                 return str(act).strip(), str(rct).strip()
-    except Exception:
-        pass
+            break
+        if isinstance(parsed, str):
+            text = parsed.strip()
+            continue
+        break
 
     act_match = re.search(r'(?:access[_\s-]*token|act)[\s:=]+({[^{}]*}|"[^"]+"|[A-Za-z0-9+/=_-]{30,})', text, re.IGNORECASE)
     rct_match = re.search(r'(?:refresh[_\s-]*token|rct)[\s:=]+({[^{}]*}|"[^"]+"|[A-Za-z0-9+/=_-]{30,})', text, re.IGNORECASE)
@@ -440,4 +450,71 @@ CONF_CUSTOM_SUBSIDY = 'custom_subsidy'
 CONF_CUSTOM_RATE_ENTITY = 'custom_rate_entity'
 CONF_CUSTOM_TIER_RATES = 'custom_tier_rates'
 CONF_CUSTOM_TIER_LIMITS = 'custom_tier_limits'
+
+TOKEN_COPY_JS = 'copy(JSON.stringify({act: localStorage.getItem("act"), rct: localStorage.getItem("rct")}))'
+TOKEN_PRINT_JS = 'JSON.stringify({act: localStorage.getItem("act"), rct: localStorage.getItem("rct")})'
+
+REAUTH_NOTIFICATION_COPY = {
+    "en": {
+        "title": "CLPHK: Authentication Required",
+        "message": (
+            "### Authentication Required ({entry_title})\n"
+            "CLP credentials have expired or been revoked (automatic refresh retries failed). "
+            "Data synchronization is paused, and **all historical data and statistics remain safe**.\n\n"
+            "**How to restore in 1 minute:**\n"
+            "1. Open an Incognito browser window, log in to `https://www.clp.com.hk`, and press **F12 ➔ Console**.\n"
+            f"2. Run `{TOKEN_COPY_JS}` — tokens will be copied to your clipboard automatically (`undefined` return value is normal).\n"
+            f"   *(If your clipboard is empty, run `{TOKEN_PRINT_JS}` and copy the displayed line directly — Safari/Chrome `= $2` format is also supported.)*\n"
+            "3. **Close the browser window directly** (do NOT click Sign Out).\n"
+            "4. Go to **Settings ➔ Devices & Services ➔ CLPHK** and click **Reconfigure / Re-authenticate** to paste."
+        ),
+    },
+    "zh-Hant": {
+        "title": "CLPHK：需要重新登入驗證",
+        "message": (
+            "### 需要重新登入驗證（{entry_title}）\n"
+            "中華電力登入憑證已過期或失效（已自動重試刷新但仍失敗）。"
+            "資料同步已暫停，**您的歷史用電數據與長效統計記錄完全保留**。\n\n"
+            "**一分鐘快速恢復方法：**\n"
+            "1. 開啟瀏覽器無痕視窗登入 `https://www.clp.com.hk`，按 **F12 ➔ Console（主控台）**。\n"
+            f"2. 執行 `{TOKEN_COPY_JS}` —— 憑證會自動複製到剪貼簿（主控台顯示 `undefined` 屬正常現象）。\n"
+            f"   *（若剪貼簿無內容，改執行 `{TOKEN_PRINT_JS}` 並直接複製輸出整行即可，亦支援 Safari/Chrome 末尾帶 `= $2` 的格式。）*\n"
+            "3. **直接關閉瀏覽器視窗**（切勿點擊登出）。\n"
+            "4. 前往 **設定 ➔ 裝置與服務 ➔ CLPHK**，點擊 **重新設定／重新驗證** 一鍵貼上即可恢復。"
+        ),
+    },
+    "zh-Hans": {
+        "title": "CLPHK：需要重新登录验证",
+        "message": (
+            "### 需要重新登录验证（{entry_title}）\n"
+            "中华电力登录凭证已过期或失效（已自动重试刷新但仍失败）。"
+            "数据同步已暂停，**您的历史用电数据与长期统计记录均安全保留**。\n\n"
+            "**一分钟快速恢复方法：**\n"
+            "1. 打开浏览器无痕窗口登录 `https://www.clp.com.hk`，按 **F12 ➔ Console（控制台）**。\n"
+            f"2. 运行 `{TOKEN_COPY_JS}` —— 凭证会自动复制到剪贴板（控制台返回 `undefined` 属正常现象）。\n"
+            f"   *（若剪贴板为空，可改运行 `{TOKEN_PRINT_JS}` 并直接复制输出整行，也直接兼容 Safari/Chrome 末尾带 `= $2` 的格式。）*\n"
+            "3. **直接关闭浏览器窗口**（切勿点击退出登录）。\n"
+            "4. 前往 **设置 ➔ 设备与服务 ➔ CLPHK**，点击 **重新配置 / 重新认证** 一键粘贴即可恢复。"
+        ),
+    },
+}
+
+
+def resolve_language(language: str | None) -> str:
+    """Resolve Home Assistant language tag to 'en', 'zh-Hant', or 'zh-Hans' (English fallback)."""
+    if not language or not isinstance(language, str):
+        return "en"
+    norm = language.strip().lower().replace("_", "-")
+    if norm in ("zh-hans", "zh-cn", "zh-sg", "zh-my") or norm.startswith("zh-hans-"):
+        return "zh-Hans"
+    if norm in ("zh-hant", "zh-hk", "zh-tw", "zh-mo") or norm.startswith("zh-hant-") or norm == "zh":
+        return "zh-Hant"
+    return "en"
+
+
+def get_reauth_notification(language: str | None, entry_title: str = "CLP") -> tuple[str, str]:
+    """Return localized (title, message) for re-authentication notification with English fallback."""
+    lang = resolve_language(language)
+    copy = REAUTH_NOTIFICATION_COPY.get(lang, REAUTH_NOTIFICATION_COPY["en"])
+    return copy["title"], copy["message"].replace("{entry_title}", entry_title or "CLP")
 

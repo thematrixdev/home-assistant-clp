@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "中華電力 (CLP) 新增指引",
-        "description": "### 📋 如何獲取中電 Token 憑證：\n\n1. **登入官網**：使用 Chrome 或 Edge 瀏覽器（建議無痕視窗）登入 [中電網上帳戶 (CLP)](https://www.clp.com.hk)。\n2. **打開主控台**：按 **F12**（或右鍵點擊「檢查」），切換至 **Console（主控台）**。\n3. **一鍵獲取 Token**：在主控台貼上並執行以下代碼：\n```javascript\nconsole.log(\"Access Token:\\n\" + localStorage.getItem(\"act\") + \"\\n\\nRefresh Token:\\n\" + localStorage.getItem(\"rct\"));\n```\n複製主控台輸出的全部文字內容。\n4. **重要注意事項**：\n- 獲取完成後請**直接關閉網頁**，**切勿點擊「登出 / Sign Out」**（登出會使 Token 立即失效）。\n- 點擊下方**「下一步」**，即可將複製的文字直接貼上一鍵輸入框。"
+        "description": "### 📋 如何獲取中電 Token 憑證：\n\n1. **登入官網**：使用 Chrome 或 Edge 瀏覽器（建議無痕視窗）登入 [中電網上帳戶 (CLP)](https://www.clp.com.hk)。\n2. **打開主控台**：按 **F12**（或右鍵點擊「檢查」），切換至 **Console（主控台）**。\n3. **一鍵複製 Token**：在主控台貼上並執行以下代碼：\n```javascript\ncopy(JSON.stringify({act: localStorage.getItem(\"act\"), rct: localStorage.getItem(\"rct\")}))\n```\n按下 Enter 後憑證會自動複製到剪貼簿（主控台回傳 `undefined` 屬正常現象）。\n\n*備用方式*：若剪貼簿為空，改執行以下代碼並直接複製輸出整行（亦支援 Safari/Chrome 末尾帶 `= $2` 的格式）：\n```javascript\nJSON.stringify({act: localStorage.getItem(\"act\"), rct: localStorage.getItem(\"rct\")})\n```\n4. **重要注意事項**：\n- 獲取完成後請**直接關閉網頁**，**切勿點擊「登出 / Sign Out」**（登出會使 Token 立即失效）。\n- 點擊下方**「下一步」**，即可直接貼上一鍵輸入框。"
       },
       "tokens": {
         "title": "中華電力 (CLP) 身分驗證",
@@ -16,7 +16,7 @@
       },
       "reauth_confirm": {
         "title": "重新認證中華電力帳戶",
-        "description": "您的中電登入憑證已過期。請依照以下指引獲取最新 Token 並貼在下方以恢復同步：\n\n1. 登入中電官網並按 F12 打開主控台 (Console)。\n2. 執行 `console.log(\"Access Token:\\n\" + localStorage.getItem(\"act\") + \"\\n\\nRefresh Token:\\n\" + localStorage.getItem(\"rct\"));` 並複製全部輸出。\n3. 直接關閉網頁（切勿點擊登出），貼上下方文字框。",
+        "description": "自動重試刷新憑證失敗，您的中電登入工作階段已過期。**所有歷史用電統計與設定均已完整保留**（無需刪除重裝），只需貼上最新憑證即可恢復同步：\n\n1. 開啟無痕視窗登入 [中電網上帳戶](https://www.clp.com.hk)，按 **F12 ➔ Console（主控台）**。\n2. 執行 `copy(JSON.stringify({act: localStorage.getItem(\"act\"), rct: localStorage.getItem(\"rct\")}))` —— 憑證會自動複製到剪貼簿（顯示 `undefined` 屬正常現象）。\n   *（備用：執行 `JSON.stringify({act: localStorage.getItem(\"act\"), rct: localStorage.getItem(\"rct\")})` 並複製輸出整行，亦支援 Safari/Chrome 末尾帶 `= $2` 的格式。）*\n3. **直接關閉瀏覽器視窗**（切勿點擊登出），再貼至下方輸入框即可。",
         "data": {
           "combined_tokens": "一鍵貼上完整 Token 內容",
           "access_token": "Access Token（若已在上方貼上則可留空）",

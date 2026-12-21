@@ -91,11 +91,12 @@
 3. 按 **F12**（或在網頁任意位置按右鍵選擇「檢查」）開啟開發者工具
 4. 切換至 **Console（主控台）** 標籤頁，貼上並執行以下程式碼：
    ```javascript
-   console.log("Access Token:\n" + localStorage.getItem("act") + "\n\nRefresh Token:\n" + localStorage.getItem("rct"));
+   copy(JSON.stringify({act: localStorage.getItem("act"), rct: localStorage.getItem("rct")}))
    ```
-5. 複製主控台輸出的全部文字內容。
+5. 按下 Enter 後憑證會自動複製到剪貼簿（主控台回傳 `undefined` 屬正常現象）。
+   *（備用方式：若剪貼簿為空，改執行 `JSON.stringify({act: localStorage.getItem("act"), rct: localStorage.getItem("rct")})` 並直接複製輸出整行，亦支援 Safari/Chrome 末尾帶 `= $2` 的格式。）*
 6. **直接關閉無痕瀏覽器視窗**（**切勿點選「登出 / Sign Out」**）。
-7. 返回 Home Assistant，將複製的文字直接貼上至 **「一鍵貼上完整 Token 內容」** 文字框。
+7. 返回 Home Assistant，直接貼上至 **「一鍵貼上完整 Token 內容」** 文字框。
 
 > ⚠️ **重要警告**：獲取憑證後，**切勿點選中電網站上的「登出 / Sign Out」按鈕**！登出操作會立即使 Refresh Token 失效，導致整合無法繼續自動續期。獲取後直接關閉瀏覽器標籤頁或視窗即可。
 
@@ -106,8 +107,9 @@
 ### 一鍵貼上與支援格式
 
 在設定或重新認證對話框中，只需將複製的文字直接貼上入 **「一鍵貼上完整 Token 內容」** 欄位，系統內建智慧解析器會自動識別並提取：
-- 包含 `Access Token:` 與 `Refresh Token:` 的主控台輸出整段文字
 - 包含 `act`/`rct` 或 `access_token`/`refresh_token` 的單一 JSON 物件
+- 瀏覽器主控台直接複製的轉義字串（包括 Safari/Chrome 末尾帶 `= $2` 的格式）
+- 包含 `Access Token:` 與 `Refresh Token:` 的主控台輸出整段文字
 - 兩個分別包含 `"data"` 的 JSON 物件 `{"data":"...","time":...,"expire":"..."}`
 - 兩行獨立的 Base64 憑證字串
 

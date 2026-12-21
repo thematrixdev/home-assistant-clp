@@ -70,6 +70,18 @@ def test_single_json_dict_with_raw_uuids():
     assert rct == "6afd1370-f674-4cdc-b9c0-d3820b65020e"
 
 
+def test_escaped_console_json_string_with_temp_var_suffix():
+    raw = (
+        '"{\\"act\\":\\"{\\\\\\"data\\\\\\":\\\\\\"NmFmYzNlM2UtZDVjMS00YWRhLWE1YTQtMTJiODBiNzMwMjEw\\\\\\",'
+        '\\\\\\"time\\\\\\":1,\\\\\\"expire\\\\\\":\\\\\\"x\\\\\\"}\\",'
+        '\\"rct\\":\\"{\\\\\\"data\\\\\\":\\\\\\"NmFmYzNlM2UtNWM1YS00NDM5LTgzMDQtYTkwZTBiNTMwMjBj\\\\\\",'
+        '\\\\\\"time\\\\\\":2,\\\\\\"expire\\\\\\":\\\\\\"y\\\\\\"}\\"}" = $2'
+    )
+    act, rct = parse_combined_tokens(raw)
+    assert act == '{"data":"NmFmYzNlM2UtZDVjMS00YWRhLWE1YTQtMTJiODBiNzMwMjEw","time":1,"expire":"x"}'
+    assert rct == '{"data":"NmFmYzNlM2UtNWM1YS00NDM5LTgzMDQtYTkwZTBiNTMwMjBj","time":2,"expire":"y"}'
+
+
 def test_empty_or_invalid_returns_none():
     assert parse_combined_tokens("") == (None, None)
     assert parse_combined_tokens("hello world") == (None, None)

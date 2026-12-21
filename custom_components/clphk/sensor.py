@@ -4,6 +4,7 @@ import asyncio
 import datetime
 import json as jsonlib
 import logging
+import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -45,6 +46,7 @@ from .const import (
     DEFAULT_TIER_LIMITS,
     DEFAULT_TIER_RATES,
     calculate_residential_bill,
+    get_reauth_notification,
     calculate_tier_consumption,
     is_auth_failure,
     is_transient,
@@ -80,12 +82,20 @@ _LOGGER = logging.getLogger(__name__)
 MIN_TIME_BETWEEN_UPDATES = datetime.timedelta(seconds=300)
 DAILY_TASK_INTERVAL = datetime.timedelta(hours=12)
 HOURLY_TASK_INTERVAL = datetime.timedelta(minutes=60)
+MAX_AUTH_FAIL_CYCLES = 2
+AUTH_RETRY_COOLDOWN_SECONDS = 60.0
+REFRESH_IMMEDIATE_ATTEMPTS = 2
+REFRESH_RETRY_DELAY_SECONDS = 2.0
 
 DOMAIN = CONF_DOMAIN
 
 
 class FatalAuthError(Exception):
     """Non-recoverable auth error that requires reconfiguration."""
+
+
+class RetryableAuthError(Exception):
+    """Temporary auth error that will be retried automatically."""
 
 
 API_DEFAULT_HEADERS = {
@@ -766,7 +776,8 @@ class CLPSensor(SensorEntity):
                     and self._refresh_token
                     and (headers or {}).get("Authorization")
                     and (
-                        error_code in (906, 100001)
+                        status == 401
+                        or error_code in (906, 100001)
                         or (status == 403 and error_data is None)
                     )
                 )
@@ -790,10 +801,19 @@ class CLPSensor(SensorEntity):
                     )
 
                 if is_auth_failure(status, error_code):
-                    await self._handle_auth_failure(status, error_content or "")
-                    raise FatalAuthError(
-                        f"CLPHK authentication failed (HTTP {status}, code {error_code}); tokens cleared."
-                    )
+                    token_lock = self._token_state.get("token_lock") if self._token_state else None
+                    if token_lock is not None:
+                        async with token_lock:
+                            await self._record_auth_failure_or_halt_locked(
+                                status,
+                                error_content or "",
+                                detail=f"HTTP {status}, code {error_code}",
+                            )
+                    else:
+                        await self._handle_auth_failure(status, error_content or "")
+                        raise FatalAuthError(
+                            f"CLPHK authentication failed (HTTP {status}, code {error_code}); tokens cleared."
+                        )
 
                 raise Exception(f"CLPHK API error: HTTP {status} for {url} (code {error_code})")
 
@@ -809,60 +829,146 @@ class CLPSensor(SensorEntity):
             _LOGGER.error("RESPONSE %s for %s: missing 'data'", status, url)
             raise ValueError('Invalid response data')
 
+        if self._token_state:
+            self._token_state["auth_fail_count"] = 0
+            self._token_state["last_auth_fail_ts"] = None
         _LOGGER.debug("RESPONSE %s for %s", status, url)
         return response_data
 
+    async def _record_auth_failure_or_halt_locked(
+        self,
+        status: int,
+        body: str,
+        detail: str = "",
+    ) -> None:
+        """Retry auth across polling cycles before clearing stored tokens. Must hold token_lock."""
+        if self._token_state.get("fatal_notified"):
+            raise FatalAuthError("CLPHK auth already failed and cleared.")
+
+        now_mono = time.monotonic()
+        last_fail_ts = self._token_state.get("last_auth_fail_ts")
+        if last_fail_ts is None or (now_mono - last_fail_ts) >= AUTH_RETRY_COOLDOWN_SECONDS:
+            self._token_state["auth_fail_count"] = int(self._token_state.get("auth_fail_count") or 0) + 1
+            self._token_state["last_auth_fail_ts"] = now_mono
+
+        fail_count = int(self._token_state.get("auth_fail_count") or 1)
+        if not self._refresh_token or fail_count >= MAX_AUTH_FAIL_CYCLES:
+            await self._handle_auth_failure(status, body, detail=detail)
+            raise FatalAuthError(
+                f"CLPHK authentication failed ({detail or f'HTTP {status}'}); tokens cleared."
+            )
+
+        _LOGGER.warning(
+            "%s: CLP authentication failed (%s, retry cycle %d/%d); keeping credentials and will retry automatically.",
+            self._name,
+            detail or f"HTTP {status}",
+            fail_count,
+            MAX_AUTH_FAIL_CYCLES,
+        )
+        raise RetryableAuthError(
+            f"Temporary auth failure ({detail or f'HTTP {status}'}); automatic retry {fail_count}/{MAX_AUTH_FAIL_CYCLES} scheduled."
+        )
+
     async def _refresh_access_token(self, stale_access_token=None):
-        """Refresh access token using stored refresh token and persist it."""
+        """Refresh access token using stored refresh token with automatic retries."""
         token_state = self._token_state
         token_lock = token_state.get("token_lock") if token_state else None
         if token_lock is None:
             raise FatalAuthError("CLPHK token state/lock unavailable.")
 
         async with token_lock:
+            if token_state.get("fatal_notified"):
+                raise FatalAuthError("CLPHK auth already cleared; reconfiguration required.")
             if stale_access_token is not None and self._access_token != stale_access_token:
                 if self._access_token is None:
                     raise FatalAuthError("CLPHK auth cleared by a concurrent failure; aborting refresh.")
                 _LOGGER.debug("Access token already refreshed by another task; skipping refresh.")
                 return
 
+            last_fail_ts = token_state.get("last_auth_fail_ts")
+            if last_fail_ts is not None and (time.monotonic() - last_fail_ts) < AUTH_RETRY_COOLDOWN_SECONDS:
+                raise RetryableAuthError("Auth refresh already failed in this polling cycle; waiting for next cycle.")
+
             if not self._refresh_token:
-                raise Exception("No refresh token available")
+                await self._handle_auth_failure(401, "", detail="missing refresh token")
+                raise FatalAuthError("No refresh token available")
 
             refresh_headers = dict(API_DEFAULT_HEADERS)
             refresh_headers["Content-Type"] = "application/json"
 
-            async with asyncio.timeout(self._timeout):
-                async with AsyncSession() as session:
-                    response = await session.request(
-                        "POST",
-                        "https://api.clp.com.hk/ts1/ms/profile/identity/manage/account/refresh_token",
-                        headers=refresh_headers,
-                        json={"refreshToken": self._refresh_token},
-                        impersonate="chrome",
+            response_text = ""
+            status = 0
+            response_json = None
+            tokens = None
+
+            for attempt in range(1, REFRESH_IMMEDIATE_ATTEMPTS + 1):
+                try:
+                    async with asyncio.timeout(self._timeout):
+                        async with AsyncSession() as session:
+                            response = await session.request(
+                                "POST",
+                                "https://api.clp.com.hk/ts1/ms/profile/identity/manage/account/refresh_token",
+                                headers=refresh_headers,
+                                json={"refreshToken": self._refresh_token},
+                                impersonate="chrome",
+                            )
+                except (asyncio.TimeoutError, ConnectionError, OSError) as ex:
+                    if attempt < REFRESH_IMMEDIATE_ATTEMPTS:
+                        _LOGGER.debug("Refresh token request %d/%d failed (%s); retrying...", attempt, REFRESH_IMMEDIATE_ATTEMPTS, ex)
+                        await asyncio.sleep(REFRESH_RETRY_DELAY_SECONDS)
+                        continue
+                    raise
+
+                response_text = response.text or ""
+                status = response.status_code
+
+                if is_transient(status) or status >= 500:
+                    if attempt < REFRESH_IMMEDIATE_ATTEMPTS:
+                        _LOGGER.debug("Refresh token returned HTTP %s (%d/%d); retrying...", status, attempt, REFRESH_IMMEDIATE_ATTEMPTS)
+                        await asyncio.sleep(REFRESH_RETRY_DELAY_SECONDS)
+                        continue
+                    raise Exception(f"Refresh token request failed with {status}")
+
+                if 400 <= status < 500:
+                    if attempt < REFRESH_IMMEDIATE_ATTEMPTS:
+                        _LOGGER.debug("Refresh token returned HTTP %s (%d/%d); retrying before counting failure...", status, attempt, REFRESH_IMMEDIATE_ATTEMPTS)
+                        await asyncio.sleep(REFRESH_RETRY_DELAY_SECONDS)
+                        continue
+                    await self._record_auth_failure_or_halt_locked(
+                        status,
+                        response_text,
+                        detail=f"refresh HTTP {status}",
                     )
-            response_text = response.text or ""
-            status = response.status_code
+                    return
 
-            if is_transient(status):
-                raise Exception(f"Refresh token request temporarily failed with {status}")
-            if 400 <= status < 500:
-                await self._handle_auth_failure(status, response_text)
-                raise FatalAuthError("Refresh token invalid/expired. Please reconfigure tokens.")
-            if status >= 500:
-                raise Exception(f"Refresh token request failed with {status}")
+                try:
+                    response_json = jsonlib.loads(response_text)
+                except jsonlib.JSONDecodeError as ex:
+                    if attempt < REFRESH_IMMEDIATE_ATTEMPTS:
+                        await asyncio.sleep(REFRESH_RETRY_DELAY_SECONDS)
+                        continue
+                    raise Exception(f"Refresh token response is not JSON: {response_text[:200]}") from ex
 
-            try:
-                response_json = jsonlib.loads(response_text)
-            except jsonlib.JSONDecodeError as ex:
-                raise Exception(f"Refresh token response is not JSON: {response_text[:200]}") from ex
+                tokens = parse_refresh_tokens(response_json)
+                if tokens is None:
+                    if attempt < REFRESH_IMMEDIATE_ATTEMPTS:
+                        await asyncio.sleep(REFRESH_RETRY_DELAY_SECONDS)
+                        continue
+                    await self._record_auth_failure_or_halt_locked(
+                        status,
+                        response_text,
+                        detail="missing token fields",
+                    )
+                    return
+                break
 
-            tokens = parse_refresh_tokens(response_json)
             if tokens is None:
-                await self._handle_auth_failure(status, response_text, detail="missing token fields")
-                raise FatalAuthError("Refresh response missing tokens; integration stopped.")
+                raise Exception("Refresh token failed unexpectedly without tokens")
 
             self._access_token, self._refresh_token, self._access_token_expiry_time = tokens
+            token_state["auth_fail_count"] = 0
+            token_state["last_auth_fail_ts"] = None
+            token_state["fatal_notified"] = False
 
             _LOGGER.debug("[SENSOR UPDATE] Persisting refreshed tokens to config entry.")
             target_entry = None
@@ -880,7 +986,13 @@ class CLPSensor(SensorEntity):
                 self.hass.config_entries.async_update_entry(target_entry, data=data)
 
     async def _handle_auth_failure(self, status: int, body: str, detail: str = None):
-        """Clear tokens, notify frontend, and stop integration on an auth failure."""
+        """Clear tokens, create persistent re-login prompt, and trigger native reauth."""
+        if self._token_state:
+            if self._token_state.get("fatal_notified"):
+                self._fatal_error = True
+                return
+            self._token_state["fatal_notified"] = True
+
         self._fatal_error = True
         self._account_number = None
         self._access_token = None
@@ -901,18 +1013,17 @@ class CLPSensor(SensorEntity):
             data["access_token_expiry_time"] = ""
             self.hass.config_entries.async_update_entry(target_entry, data=data)
 
-        reason = f" ({detail})" if detail else ""
-        message = (
-            f"CLPHK authentication failed{reason} with HTTP {status}. "
-            "Tokens were cleared and the integration was stopped. "
-            "Please re-authenticate your CLP account."
+        entry_title = (target_entry.title if target_entry else None) or self._name or "CLP"
+        title, message = get_reauth_notification(
+            getattr(getattr(self.hass, "config", None), "language", None),
+            entry_title,
         )
         try:
             await self.hass.services.async_call(
                 "persistent_notification",
                 "create",
                 {
-                    "title": "CLPHK Authentication Failed",
+                    "title": title,
                     "message": message,
                     "notification_id": f"clphk_auth_failed_{self._entry_id or 'default'}",
                 },
@@ -923,13 +1034,16 @@ class CLPSensor(SensorEntity):
 
         if target_entry:
             try:
-                self.hass.async_create_task(
-                    self.hass.config_entries.flow.async_init(
-                        DOMAIN,
-                        context={"source": "reauth", "entry_id": target_entry.entry_id},
-                        data=target_entry.data,
+                if hasattr(target_entry, "async_start_reauth"):
+                    target_entry.async_start_reauth(self.hass)
+                else:
+                    self.hass.async_create_task(
+                        self.hass.config_entries.flow.async_init(
+                            DOMAIN,
+                            context={"source": "reauth", "entry_id": target_entry.entry_id},
+                            data=target_entry.data,
+                        )
                     )
-                )
             except Exception as ex:
                 _LOGGER.debug("Could not start reauth flow: %s", ex)
 

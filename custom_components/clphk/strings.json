@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "China Light & Power (CLP) Setup Guide",
-        "description": "### 📋 How to Obtain CLP Token Credentials:\n\n1. **Log in**: Open Chrome or Edge (Incognito window recommended) and log in to [CLP Online](https://www.clp.com.hk).\n2. **Open Console**: Press **F12** (or right-click and select Inspect), then switch to the **Console** tab.\n3. **Quick Copy**: Paste and run the following command in the console:\n```javascript\nconsole.log(\"Access Token:\\n\" + localStorage.getItem(\"act\") + \"\\n\\nRefresh Token:\\n\" + localStorage.getItem(\"rct\"));\n```\nCopy the entire output printed in the console.\n4. **Important Notice**:\n- Close the browser window directly when done. **DO NOT click \"Sign Out\"** (signing out will invalidate your tokens).\n- Click **\"Next\"** below and paste the copied text directly into the one-click input box."
+        "description": "### 📋 How to Obtain CLP Token Credentials:\n\n1. **Log in**: Open Chrome or Edge (Incognito window recommended) and log in to [CLP Online](https://www.clp.com.hk).\n2. **Open Console**: Press **F12** (or right-click and select Inspect), then switch to the **Console** tab.\n3. **One-Click Copy**: Paste and run the following command in the console:\n```javascript\ncopy(JSON.stringify({act: localStorage.getItem(\"act\"), rct: localStorage.getItem(\"rct\")}))\n```\nAfter pressing Enter, your tokens are copied to the clipboard automatically (`undefined` return value is normal).\n\n*Fallback*: If your clipboard is empty, run:\n```javascript\nJSON.stringify({act: localStorage.getItem(\"act\"), rct: localStorage.getItem(\"rct\")})\n```\nCopy the displayed output line directly (even Safari/Chrome lines ending with `= $2` are supported).\n4. **Important Notice**:\n- Close the browser window directly when done. **DO NOT click \"Sign Out\"** (signing out will invalidate your tokens).\n- Click **\"Next\"** below and paste directly into the one-click input box."
       },
       "tokens": {
         "title": "Token Authentication",
@@ -16,7 +16,7 @@
       },
       "reauth_confirm": {
         "title": "Re-authenticate CLP Account",
-        "description": "Your CLP login credentials have expired. Follow these steps to obtain a new token:\n\n1. Log in to CLP and open Console (F12).\n2. Run `console.log(\"Access Token:\\n\" + localStorage.getItem(\"act\") + \"\\n\\nRefresh Token:\\n\" + localStorage.getItem(\"rct\"));` and copy the output.\n3. Close the browser window (do not sign out), then paste into the box below.",
+        "description": "Your CLP login session has expired after automatic retries. **All historical energy data and settings are preserved** — simply paste new tokens below to resume syncing:\n\n1. Open an Incognito window, log in to [CLP Online](https://www.clp.com.hk), and press **F12 ➔ Console**.\n2. Run `copy(JSON.stringify({act: localStorage.getItem(\"act\"), rct: localStorage.getItem(\"rct\")}))` — tokens are copied automatically (`undefined` is normal).\n   *(Fallback: run `JSON.stringify({act: localStorage.getItem(\"act\"), rct: localStorage.getItem(\"rct\")})` and copy the displayed line; Safari/Chrome `= $2` format is also supported.)*\n3. **Close the browser window directly** (do NOT click Sign Out), then paste below.",
         "data": {
           "combined_tokens": "Paste All Tokens (One-Click)",
           "access_token": "Access Token (optional if pasted above)",
