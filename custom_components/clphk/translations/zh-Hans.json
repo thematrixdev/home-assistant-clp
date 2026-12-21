@@ -28,6 +28,7 @@
         "description": "自定义电价与费率设置、用电数据同步开关，以及可选的 Token 凭证更新（若不更新 Token 请留空对应字段）。",
         "data": {
           "name": "集成/设备名称",
+          "ca_number": "供电账户号码（CA）",
           "custom_fixed_rate": "自定义固定电价（港币/度）",
           "custom_fuel_cents": "自定义燃料调整费（分/度）",
           "custom_subsidy": "每期电费补贴/资助扣减（港币）",
@@ -46,6 +47,7 @@
         },
         "data_description": {
           "name": "自定义此 CLP 设备名称及实体前缀。默认值：CLP。",
+          "ca_number": "输入要同步的物业的供电账户号码。留空则使用默认账户。",
           "custom_fixed_rate": "默认 0。填 0 时自动采用中电官方阶梯及预估有效电价；若填入数值（如 1.25）则强制按该固定单价计算用电成本。",
           "custom_fuel_cents": "默认 0。填 0 时每月自动同步中电官方最新公布的燃料调整费（当前为 47.4 仙）；填入具体数值可手动锁定费率。",
           "custom_subsidy": "默认 0。若享有政府电费补贴或节能资助，在此填入每期双月账单扣减金额（港币），预估电费将自动减去此补贴。",
@@ -65,6 +67,7 @@
       }
     },
     "error": {
+      "ca_not_found": "当前登录的中电账号下找不到此供电账户号码。",
       "invalid_auth": "验证失败，请检查 Token 是否有效。",
       "access_token_invalid": "Access Token 无效，请提供有效凭证。",
       "access_token_expired": "Access Token 已过期，请重新登录中电网站抓取新凭证。",

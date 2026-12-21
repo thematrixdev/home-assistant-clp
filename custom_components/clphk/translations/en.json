@@ -28,6 +28,7 @@
         "description": "Configure electricity tariff & price settings, data sync preferences, and optional token updates (leave blank to keep current credentials unchanged).",
         "data": {
           "name": "Integration/Device Name",
+          "ca_number": "Contract Account (CA) Number",
           "custom_fixed_rate": "Custom Fixed Price (HKD/kWh)",
           "custom_fuel_cents": "Custom Fuel Clause Adjustment (cents/kWh)",
           "custom_subsidy": "Bi-monthly Subsidy / Discount (HKD)",
@@ -46,6 +47,7 @@
         },
         "data_description": {
           "name": "Custom name for this CLP device and entity prefix. Default: CLP.",
+          "ca_number": "Enter the CA number for the property to sync. Leave blank to use the default account.",
           "custom_fixed_rate": "Default 0. When 0, automatically uses CLP official tiered pricing and estimation; set a positive value (e.g. 1.25) to enforce a flat rate.",
           "custom_fuel_cents": "Default 0. When 0, automatically syncs CLP latest monthly fuel adjustment charge (currently 47.4 cents); set a value to manually lock.",
           "custom_subsidy": "Default 0. Enter government electricity subsidy/rebate amount (HKD) per bi-monthly bill to deduct from projected cost.",
@@ -65,6 +67,7 @@
       }
     },
     "error": {
+      "ca_not_found": "This CA number was not found under the signed-in CLP account.",
       "invalid_auth": "Authentication failed. Please check your token values.",
       "access_token_invalid": "Access token is invalid. Please provide a valid token.",
       "access_token_expired": "Access token has expired. Please refresh your login and try again.",
